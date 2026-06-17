@@ -1,0 +1,29 @@
+# Python runtime
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual env
+.venv/
+env/
+venv/
+
+# Logs and databases
+logs/
+*.log
+jobs.db
+*.db
+
+# Generated STT responses / test artifacts
+stt_response*.json
+test_stt.wav
+
+# Local HTML snapshots
+homepage*.html
+
+# Editor configs
+.vscode/
+.idea/
+
+# macOS
+.DS_Store

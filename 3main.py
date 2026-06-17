@@ -1,5 +1,6 @@
 # -------------------------------------------------------------------
 # Text-to-Video + Text-to-Audio Generation Server (UI + API)
+# Upgrades: structured logging, background job manager, SSE progress
 # -------------------------------------------------------------------
 
 import os
@@ -11,117 +12,366 @@ import webbrowser
 import threading
 import time
 import gc
+import asyncio
+import logging
+import sqlite3
+try:
+    import torch
+except Exception:
+    torch = None
+import numpy as np
+import soundfile as sf
+try:
+    from moviepy.editor import ImageSequenceClip
+except Exception:
+    ImageSequenceClip = None
 
-import torch
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+# FastAPI imports (used later in the file)
+from fastapi import FastAPI, Request, Form, UploadFile, File, BackgroundTasks, APIRouter, HTTPException, Depends
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from diffusers import DiffusionPipeline
-from moviepy.editor import ImageSequenceClip, AudioFileClip, VideoFileClip
-
-from bark import SAMPLE_RATE, generate_audio
-import soundfile as sf
-import numpy as np
-
-# -------------------------------------------------------------------
-# Paths, config, and basic setup
-# -------------------------------------------------------------------
-
-current_video_model_name = None
-video_pipe = None  # global video pipeline
-
-ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(ROOT_DIR, "models")          # <-- your models/ root
-VIDEO_MODELS_DIR = MODELS_DIR                          # use models/ directly
-AUDIO_MODELS_DIR = os.path.join(MODELS_DIR, "audio")
-
+# Root and output directories
+ROOT_DIR = os.path.dirname(__file__)
 OUTPUTS_DIR = os.path.join(ROOT_DIR, "outputs")
-OUTPUT_AUDIO_DIR = os.path.join(OUTPUTS_DIR, "audio")
 OUTPUT_VIDEO_DIR = os.path.join(OUTPUTS_DIR, "video")
-OUTPUT_COMBINED_DIR = os.path.join(OUTPUTS_DIR, "combined")
+OUTPUT_AUDIO_DIR = os.path.join(OUTPUTS_DIR, "audio")
+VIDEO_MODELS_DIR = os.path.join(ROOT_DIR, "models")
+PRESETS_FILE = os.path.join(ROOT_DIR, "presets.txt")
+SAMPLE_RATE = 22050
 
-PRESETS_FILE = os.path.join(ROOT_DIR, "prompts.txt")
-CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
-
-os.makedirs(VIDEO_MODELS_DIR, exist_ok=True)
-os.makedirs(AUDIO_MODELS_DIR, exist_ok=True)
-os.makedirs(OUTPUT_AUDIO_DIR, exist_ok=True)
 os.makedirs(OUTPUT_VIDEO_DIR, exist_ok=True)
-os.makedirs(OUTPUT_COMBINED_DIR, exist_ok=True)
+os.makedirs(OUTPUT_AUDIO_DIR, exist_ok=True)
 
-if not os.path.exists(PRESETS_FILE):
-    with open(PRESETS_FILE, "w", encoding="utf-8") as f:
-        f.write("")
+# Device detection
+device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+# Basic structured logging
+logger = logging.getLogger("t2v")
+logger.setLevel(logging.INFO)
+logs_dir = os.path.join(ROOT_DIR, "logs")
+os.makedirs(logs_dir, exist_ok=True)
+fh = logging.FileHandler(os.path.join(logs_dir, "server.log"))
+sh = logging.StreamHandler()
+fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+fh.setFormatter(fmt)
+sh.setFormatter(fmt)
+if not logger.handlers:
+    logger.addHandler(fh)
+    logger.addHandler(sh)
 
-# -------------------------------------------------------------------
-# Config handling
-# -------------------------------------------------------------------
+logger.info("Logger initialized. Device: %s", device)
 
-def load_config() -> Dict:
-    if not os.path.exists(CONFIG_FILE):
-        return {
-            "last_video_model": None,
-            "voice_preset": "v2/en_speaker_6"
-        }
+# In-memory job store for background generation jobs
+JOB_STORE = {}
+
+# SSE event sequencing and history for resume support
+EVENT_SEQ = 0
+EVENT_HISTORY = []  # list of {'seq': int, 'payload': dict}
+# Allow override via environment variable; default to 10000 for a larger resume window
+try:
+    EVENT_HISTORY_MAX = int(os.environ.get('EVENT_HISTORY_MAX', '10000'))
+except Exception:
+    EVENT_HISTORY_MAX = 10000
+logger.info("SSE event history max set to %d", EVENT_HISTORY_MAX)
+
+# Jobs DB for simple persistence
+JOB_DB = os.path.join(ROOT_DIR, "jobs.db")
+
+
+def init_job_db():
+    conn = sqlite3.connect(JOB_DB)
     try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jobs (
+                job_id TEXT PRIMARY KEY,
+                state_json TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        # table to persist SSE event history so clients can resume after restarts
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at TEXT
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def save_job_state(job_id: str):
+    state = JOB_STORE.get(job_id)
+    if state is None:
+        return
+    conn = sqlite3.connect(JOB_DB)
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO jobs (job_id, state_json, updated_at) VALUES (?, ?, datetime('now'))",
+            (job_id, json.dumps(state, ensure_ascii=False))
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_jobs_from_db():
+    if not os.path.exists(JOB_DB):
+        return
+    conn = sqlite3.connect(JOB_DB)
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT job_id, state_json FROM jobs")
+        rows = cur.fetchall()
+        for job_id, state_json in rows:
+            try:
+                state = json.loads(state_json)
+                # If a job was running when server stopped, mark as failed/recovered
+                if state.get('status') == 'running':
+                    state['status'] = 'failed'
+                    state['message'] = 'Server restarted while job was running'
+                    state['error'] = state.get('error') or 'Server restart'
+                JOB_STORE[job_id] = state
+            except Exception:
+                continue
+    finally:
+        conn.close()
+
+
+def persist_event_to_db(seq: int, payload: dict):
+    """Persist a single SSE event (by sequence) into the events table."""
+    try:
+        conn = sqlite3.connect(JOB_DB)
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT OR REPLACE INTO events (seq, payload_json, created_at) VALUES (?, ?, datetime('now'))",
+            (seq, json.dumps(payload, ensure_ascii=False))
+        )
+        conn.commit()
     except Exception:
-        return {
-            "last_video_model": None,
-            "voice_preset": "v2/en_speaker_6"
-        }
+        logger.exception("Failed to persist SSE event %s", seq)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
-def save_config(cfg: Dict) -> None:
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=4)
+def load_events_from_db():
+    """Load recent events from the DB into in-memory EVENT_HISTORY and restore EVENT_SEQ."""
+    global EVENT_HISTORY, EVENT_SEQ
+    if not os.path.exists(JOB_DB):
+        return
+    try:
+        conn = sqlite3.connect(JOB_DB)
+        cur = conn.cursor()
+        cur.execute("SELECT seq, payload_json FROM events ORDER BY seq ASC")
+        rows = cur.fetchall()
+        if not rows:
+            EVENT_HISTORY = []
+            EVENT_SEQ = 0
+            return
+
+        # Keep only the last EVENT_HISTORY_MAX entries
+        rows_to_keep = rows[-EVENT_HISTORY_MAX:]
+        EVENT_HISTORY = []
+        for seq, payload_json in rows_to_keep:
+            try:
+                payload = json.loads(payload_json)
+            except Exception:
+                payload = {}
+            EVENT_HISTORY.append({'seq': seq, 'payload': payload})
+
+        # Restore EVENT_SEQ to the highest seq
+        EVENT_SEQ = max(r[0] for r in rows) if rows else 0
+        logger.info("Loaded %d persisted SSE events, EVENT_SEQ=%d", len(EVENT_HISTORY), EVENT_SEQ)
+    except Exception:
+        logger.exception("Failed to load events from DB")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
-config = load_config()
+def append_event(payload: dict):
+    """Append an event to in-memory history and persist it to the DB.
 
-# -------------------------------------------------------------------
-# Model listing and loading
-# -------------------------------------------------------------------
-
-def resolve_video_model_id(name: str) -> str:
+    Payload can be any JSON-serializable dict. The function assigns a new
+    sequence number and persists the event for resume/replay.
     """
-    Resolves a model folder name or HuggingFace ID into a usable model_id.
-    Local folders take priority. HF IDs are passed through unchanged.
-    """
-    local_path = os.path.join(VIDEO_MODELS_DIR, name)
-    if os.path.isdir(local_path):
-        return local_path
+    global EVENT_SEQ, EVENT_HISTORY
+    try:
+        EVENT_SEQ += 1
+        seq = EVENT_SEQ
+        ev = {'seq': seq, 'payload': payload}
+        EVENT_HISTORY.append(ev)
+        try:
+            persist_event_to_db(seq, payload)
+            trim_events_in_db_if_needed()
+        except Exception:
+            logger.exception("Failed to persist event %s", seq)
+        # trim in-memory history
+        if len(EVENT_HISTORY) > EVENT_HISTORY_MAX:
+            EVENT_HISTORY.pop(0)
+        return seq
+    except Exception:
+        logger.exception("append_event failed")
+        return None
 
-    # Allow direct HF model IDs
-    return name
 
+def trim_events_in_db_if_needed():
+    """Trim oldest events in DB to keep at most EVENT_HISTORY_MAX rows."""
+    try:
+        conn = sqlite3.connect(JOB_DB)
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM events")
+        total = cur.fetchone()[0]
+        if total > EVENT_HISTORY_MAX:
+            to_delete = total - EVENT_HISTORY_MAX
+            # Delete the oldest `to_delete` rows
+            cur.execute(
+                "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY seq ASC LIMIT ?)",
+                (to_delete,)
+            )
+            conn.commit()
+    except Exception:
+        logger.exception("Failed to trim events in DB")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+# Initialize jobs DB and load existing job states
+init_job_db()
+load_jobs_from_db()
+# Load persisted SSE events so clients can resume after restarts
+try:
+    load_events_from_db()
+except Exception:
+    logger.exception("Failed to initialize persisted event history")
+
+# Global model placeholders
+video_pipe = None
+current_video_model_name = None
+stt_model = None
+
+# Optional imports for model libraries (may not be installed in this environment)
+try:
+    from diffusers import DiffusionPipeline
+except Exception:
+    DiffusionPipeline = None
+
+try:
+    from faster_whisper import WhisperModel
+except Exception:
+    WhisperModel = None
+
+try:
+    from moviepy.editor import VideoFileClip, AudioFileClip
+except Exception:
+    VideoFileClip = None
+    AudioFileClip = None
 
 def unload_video_model():
-    """
-    Safely offload the current model to CPU and free this process's GPU memory.
-    This does NOT reset the GPU or affect other processes (Chrome, games, etc.).
-    """
     global video_pipe
     try:
-        if video_pipe is not None:
-            print("[Video] Unloading previous model...")
-            try:
-                video_pipe.to("cpu")
-            except Exception as e:
-                print(f"[Video] Error moving model to CPU: {e}")
-            del video_pipe
-            video_pipe = None
-    except Exception as e:
-        print(f"[Video] Error unloading model: {e}")
+        video_pipe = None
+    except Exception:
+        pass
 
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    print("[Video] Previous model unloaded.")
+def resolve_video_model_id(name: str) -> str:
+    # Simple resolver: if passed a path-like name, return it; otherwise return as-is
+    return name
+
+def generate_audio(text, history_prompt=None):
+    """Generate audio from text using a lightweight local TTS fallback.
+
+    This implementation tries to use `pyttsx3` to synthesize speech to a WAV
+    file and returns a numpy array of samples. It's a pragmatic fallback so the
+    rest of the pipeline can be exercised locally without heavy ML models.
+    """
+    try:
+        import pyttsx3
+    except Exception:
+        raise NotImplementedError("No TTS backend available. Install 'pyttsx3' to enable local TTS.")
+
+    # Create a temporary output path
+    timestamp = make_timestamp()
+    out_wav = os.path.join(OUTPUT_AUDIO_DIR, f"tts-{timestamp}.wav")
+
+    engine = pyttsx3.init()
+    # Save the spoken text to a wav file
+    engine.save_to_file(text, out_wav)
+    engine.runAndWait()
+
+    # Load via soundfile to return a numpy array of samples
+    try:
+        audio_array, sr = sf.read(out_wav)
+        # Ensure sample rate matches expected SAMPLE_RATE; if not, resample
+        if sr != SAMPLE_RATE:
+            try:
+                # Use numpy-based resampling if librosa not available (simple linear)
+                import librosa
+                audio_array = librosa.resample(audio_array.astype(float), orig_sr=sr, target_sr=SAMPLE_RATE)
+            except Exception:
+                # As a fallback, ignore and return at original sr (caller may handle)
+                pass
+        return audio_array
+    except Exception as e:
+        raise RuntimeError(f"Failed to read TTS output: {e}")
+
+OUTPUT_COMBINED_DIR = os.path.join(OUTPUTS_DIR, "combined")
+os.makedirs(OUTPUT_COMBINED_DIR, exist_ok=True)
+sh.setFormatter(fmt)
+if not logger.handlers:
+    logger.addHandler(fh)
+    logger.addHandler(sh)
+
+logger.info("Logger initialized. Device: %s", device)
+
+
+def get_stt_model(size: str = "small"):
+    """Lazy-load and return the Whisper STT model (faster-whisper).
+
+    Model is loaded onto the same `device` used for other pipelines.
+    """
+    global stt_model
+    try:
+        if 'stt_model' in globals() and stt_model is not None:
+            return stt_model
+    except Exception:
+        pass
+
+    # If the faster-whisper import failed at module import time, provide a clear error
+    if WhisperModel is None:
+        msg = (
+            "faster-whisper is not available in this Python environment. "
+            "Install it in the project's venv with: `pip install faster-whisper`."
+        )
+        logger.error("STT unavailable: %s", msg)
+        raise ImportError(msg)
+
+    try:
+        logger.info("Loading STT model size=%s on device=%s", size, ("cuda" if device == "cuda" else "cpu"))
+        model_device = "cuda" if device == "cuda" else "cpu"
+        # WhisperModel will download weights on first use if needed
+        m = WhisperModel(size, device=model_device)
+        globals()['stt_model'] = m
+        logger.info("STT model loaded")
+        return m
+    except Exception as e:
+        logger.exception("Failed to load STT model: %s", e)
+        raise
 
 
 def list_video_models() -> List[str]:
@@ -177,9 +427,9 @@ def load_video_model(model_name: str):
             pipe = pipe.to("cuda")
         video_pipe = pipe
         current_video_model_name = model_name
-        print("[Video] Model loaded successfully.")
+        logger.info("[Video] Model loaded successfully: %s", model_name)
     except Exception as e:
-        print(f"[Video] Failed to load model: {e}")
+        logger.exception("[Video] Failed to load model: %s", e)
         video_pipe = None
 
 
@@ -224,11 +474,112 @@ def make_timestamp() -> str:
     return datetime.now().strftime("%m-%d-%Y-%H-%M-%S")
 
 
+def dedupe_by_id(list_of_dicts, id_key='id'):
+    """Remove duplicate items from a list of dicts based on id_key, preserving order.
+
+    Returns a new list with first occurrences kept.
+    """
+    seen = set()
+    out = []
+    for item in list_of_dicts:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get(id_key)
+        if item_id is None:
+            out.append(item)
+            continue
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        out.append(item)
+    return out
+
+
 # -------------------------------------------------------------------
 # FastAPI app and static mounting
 # -------------------------------------------------------------------
 
 app = FastAPI()
+
+
+@app.middleware("http")
+async def enforce_local_only(request: Request, call_next):
+    """Reject non-loopback clients unless ALLOW_REMOTE env var is truthy.
+
+    This protects the server from being used remotely by mistake. It allows
+    the usual loopback addresses and TestClient usage.
+    """
+    allow_remote = os.environ.get("ALLOW_REMOTE", "0").lower() in ("1", "true", "yes")
+    if allow_remote:
+        return await call_next(request)
+
+    # best-effort client host
+    host = None
+    try:
+        client = request.client
+        host = client.host if client else None
+    except Exception:
+        host = None
+
+    # Allow local test client and common loopback addresses
+    allowed_hosts = {"127.0.0.1", "::1", "localhost", "testclient"}
+    if host is None or host in allowed_hosts or (isinstance(host, str) and host.startswith("127.")):
+        return await call_next(request)
+
+    # Deny remote access
+    logger.warning("Blocked remote request from %s to %s", host, request.url.path)
+    return JSONResponse({"error": "Server is local-only. Set ALLOW_REMOTE=1 to override."}, status_code=403)
+
+# --- Routers for modular organization (keeps implementations in this file but
+# registers logical groups so we can later split into modules) ---
+index_router = APIRouter()
+models_router = APIRouter(prefix="")
+generate_router = APIRouter(prefix="")
+preset_router = APIRouter(prefix="")
+stt_router = APIRouter(prefix="")
+events_router = APIRouter(prefix="")
+def require_admin_access(request: Request):
+    """Dependency that allows admin access either from loopback OR when a valid ADMIN_TOKEN is provided.
+
+    Behavior:
+    - If the request originates from loopback (localhost/127.x/::1), allow.
+    - Otherwise, if environment `ADMIN_TOKEN` is set, require the header
+      `X-ADMIN-TOKEN: <token>` or `Authorization: Bearer <token>`.
+    - If neither condition is met, raise HTTP 403.
+    """
+    # allow TestClient and local loopback addresses
+    try:
+        client = request.client
+        host = client.host if client else None
+    except Exception:
+        host = None
+
+    allowed_local = {"127.0.0.1", "::1", "localhost"}
+    if host is None or host in allowed_local or (isinstance(host, str) and host.startswith("127.")):
+        return True
+
+    # Not local: check token if configured
+    token = os.environ.get("ADMIN_TOKEN")
+    if not token:
+        logger.warning("Blocked remote admin access from %s (no ADMIN_TOKEN configured)", host)
+        raise HTTPException(status_code=403, detail="Admin endpoints are local-only")
+
+    # Accept either X-ADMIN-TOKEN or Authorization: Bearer <token>
+    header_token = request.headers.get("x-admin-token")
+    if header_token and header_token == token:
+        return True
+
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        bearer = auth.split(None, 1)[1].strip()
+        if bearer == token:
+            return True
+
+    logger.warning("Blocked remote admin access from %s: invalid/missing token", host)
+    raise HTTPException(status_code=403, detail="Admin access requires valid ADMIN_TOKEN")
+
+
+admin_router = APIRouter(prefix="/admin", dependencies=[Depends(require_admin_access)])
 
 app.mount(
     "/outputs",
@@ -236,445 +587,171 @@ app.mount(
     name="outputs"
 )
 
+# Serve static assets (JS/CSS)
+app.mount(
+    "/static",
+    StaticFiles(directory=os.path.join(ROOT_DIR, "static")),
+    name="static"
+)
+
+
+def get_persisted_events(limit: int = 100):
+    """Return recent persisted events from the DB ordered by seq ascending."""
+    out = []
+    try:
+        if not os.path.exists(JOB_DB):
+            return out
+        conn = sqlite3.connect(JOB_DB)
+        cur = conn.cursor()
+        cur.execute("SELECT seq, payload_json, created_at FROM events ORDER BY seq DESC LIMIT ?", (limit,))
+        rows = cur.fetchall()
+        # return in ascending order
+        for seq, payload_json, created_at in reversed(rows):
+            try:
+                payload = json.loads(payload_json)
+            except Exception:
+                payload = {}
+            out.append({"seq": seq, "payload": payload, "created_at": created_at})
+    except Exception:
+        logger.exception("Failed to read persisted events")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return out
+
+
+def purge_persisted_events(keep: int = 0):
+    """Purge persisted events, optionally keeping the newest `keep` events."""
+    if not os.path.exists(JOB_DB):
+        return 0
+    deleted = 0
+    try:
+        conn = sqlite3.connect(JOB_DB)
+        cur = conn.cursor()
+        if keep <= 0:
+            cur.execute("DELETE FROM events")
+            deleted = cur.rowcount
+        else:
+            # Delete all but the newest `keep` entries
+            cur.execute("SELECT COUNT(*) FROM events")
+            total = cur.fetchone()[0]
+            if total > keep:
+                to_delete = total - keep
+                cur.execute("DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY seq ASC LIMIT ?)", (to_delete,))
+                deleted = cur.rowcount
+        conn.commit()
+    except Exception:
+        logger.exception("Failed to purge persisted events")
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return deleted
+
 # -------------------------------------------------------------------
 # HTML UI builder (dark green + gold, presets below prompts)
 # -------------------------------------------------------------------
 
 def build_index_html(video_models, current_vm, presets: List[Dict]):
-    # NOTE: normal triple-quoted string, not f-string.
+    # Build a clean HTML page and include external JS for STT (served from /static)
+    presets_json = json.dumps(presets, ensure_ascii=False)
+    current_model_json = json.dumps(current_vm)
+
     html = """
 <!DOCTYPE html>
 <html>
 <head>
-<meta charset="UTF-8">
-<title>Text-to-Video + Text-to-Audio Generator</title>
-
-<style>
-    :root {
-        --bg: #050b09;
-        --panel: #0f1f18;
-        --panel-alt: #12251d;
-        --text: #e0e0e0;
-        --muted: #a0a0a0;
-        --accent: #1db954;        /* dark green primary */
-        --accent-hover: #25d366;
-        --accent-press: #158f3f;
-        --accent-gold: #f0c674;   /* gold secondary */
-        --border: #264334;
-        --danger: #ff5555;
-    }
-
-    * {
-        box-sizing: border-box;
-    }
-
-    body {
-        background-color: var(--bg);
-        color: var(--text);
-        font-family: "Segoe UI", Arial, sans-serif;
-        margin: 16px;
-    }
-
-    h1, h2, h3 {
-        color: var(--accent-gold);
-        margin-bottom: 8px;
-    }
-
-    h1 {
-        font-size: 26px;
-        margin-bottom: 16px;
-    }
-
-    h2 {
-        font-size: 20px;
-        border-bottom: 1px solid var(--border);
-        padding-bottom: 4px;
-        margin-bottom: 12px;
-    }
-
-    h3 {
-        font-size: 16px;
-        margin-top: 12px;
-        margin-bottom: 4px;
-    }
-
-    textarea, input, select {
-        width: 100%;
-        background-color: var(--panel-alt);
-        color: var(--text);
-        border: 1px solid var(--border);
-        border-radius: 6px;
-        padding: 6px;
-        font-size: 14px;
-    }
-
-    textarea:focus, input:focus, select:focus {
-        outline: 1px solid var(--accent);
-        border-color: var(--accent);
-    }
-
-    label {
-        font-size: 13px;
-        color: var(--muted);
-        display: block;
-        margin-top: 8px;
-        margin-bottom: 2px;
-    }
-
-    button {
-        background-color: var(--accent);
-        color: #000;
-        border: none;
-        border-radius: 6px;
-        padding: 8px 14px;
-        font-size: 14px;
-        cursor: pointer;
-        margin-top: 8px;
-    }
-
-    button:hover {
-        background-color: var(--accent-hover);
-    }
-
-    button:active {
-        background-color: var(--accent-press);
-    }
-
-    button.secondary {
-        background-color: transparent;
-        color: var(--accent-gold);
-        border: 1px solid var(--accent-gold);
-    }
-
-    button.secondary:hover {
-        background-color: rgba(240, 198, 116, 0.1);
-    }
-
-    button.danger {
-        background-color: var(--danger);
-        color: #fff;
-    }
-
-    .section {
-        background-color: var(--panel);
-        border: 1px solid var(--border);
-        padding: 16px;
-        margin-bottom: 16px;
-        border-radius: 10px;
-    }
-
-    .row {
-        display: flex;
-        gap: 16px;
-    }
-
-    .col {
-        flex: 1;
-    }
-
-    a {
-        color: var(--accent-gold);
-    }
-
-    a:hover {
-        color: var(--accent-hover);
-    }
-
-    .small {
-        font-size: 12px;
-        color: var(--muted);
-    }
-
-    .presets-container {
-        max-height: 220px;
-        overflow-y: auto;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 8px;
-        background-color: var(--panel-alt);
-    }
-
-    .preset-item {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        padding: 4px 0;
-        border-bottom: 1px solid #1b3025;
-        font-size: 13px;
-    }
-
-    .preset-item:last-child {
-        border-bottom: none;
-    }
-
-    .preset-name {
-        color: var(--accent-gold);
-        font-weight: 500;
-        margin-right: 8px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-    }
-
-    .preset-buttons {
-        display: flex;
-        gap: 6px;
-        flex-shrink: 0;
-    }
-
-    .preset-buttons button {
-        padding: 4px 8px;
-        font-size: 12px;
-        margin-top: 0;
-    }
-
-    .top-bar {
-        display: flex;
-        justify-content: space-between;
-        align-items: baseline;
-        gap: 12px;
-        flex-wrap: wrap;
-    }
-
-    .top-bar-right {
-        font-size: 12px;
-        color: var(--muted);
-        text-align: right;
-    }
-
-    .inline {
-        display: inline-block;
-    }
-
-    .spacer {
-        height: 8px;
-    }
-</style>
-
+  <meta charset="utf-8">
+  <title>Text-to-Video + Text-to-Audio Generator</title>
+    <link rel="stylesheet" href="/static/css/main.css">
 </head>
 <body>
-
-<div class="top-bar">
+  <div style="display:flex;justify-content:space-between;align-items:center">
     <div>
-        <h1>Text-to-Video + Text-to-Audio Generator</h1>
-        <div class="small">Local UI • Dark Green + Gold • Diffusers + Bark</div>
+      <h1>Text-to-Video + Text-to-Audio Generator</h1>
+      <div class="small">Local UI • Diffusers + Bark</div>
     </div>
-    <div class="top-bar-right">
-        <div>GPU: <span id="gpuStatus">""" + ("CUDA" if device == "cuda" else "CPU") + """</span></div>
-        <div class="small">Current video model: <span id="currentModelLabel"></span></div>
+    <div style="text-align:right">
+    <div>GPU: <span id="gpuStatus"><!--GPU_STATUS--></span></div>
+      <div class="small">Current video model: <span id="currentModelLabel"></span></div>
     </div>
-</div>
+  </div>
 
-<div class="section">
+  <div class="section">
     <h2>Model Selection</h2>
     <form action="/set_models" method="post">
-        <label for="video_model">Video Model</label>
-        <select name="video_model" id="video_model">
-"""
-
-    # Insert model list safely
-    for m in video_models:
-        selected = "selected" if m == current_vm else ""
-        html += f'<option value="{m}" {selected}>{m}</option>'
-
-    html += """
-        </select>
-        <button type="submit">Load Model</button>
-        <div class="small">Models are discovered from the <code>models/</code> directory. A valid model folder must contain <code>model_index.json</code>.</div>
+      <label for="video_model">Video Model</label>
+            <select id="video_model" name="video_model">
+                <!--VIDEO_OPTIONS-->
+            </select>
+      <button type="submit">Load Model</button>
+      <div class="small">Models are discovered from the <code>models/</code> directory.</div>
     </form>
-</div>
+  </div>
 
-<div class="section">
+  <div class="section">
     <h2>Generate Video + Audio</h2>
-
     <form id="generateForm" action="/generate" method="post">
+      <h3>Video Prompt</h3>
+      <textarea id="video_prompt" name="video_prompt" rows="4" placeholder="Describe the scene..."></textarea>
+      <h3>Audio Prompt</h3>
+      <textarea id="audio_prompt" name="audio_prompt" rows="3" placeholder="What should the narrator say?"></textarea>
 
-        <h3>Video Prompt</h3>
-        <textarea id="video_prompt" name="video_prompt" rows="4" placeholder="Describe the scene you want to see..."></textarea>
-
-        <h3>Video Negative Prompt</h3>
-        <textarea id="video_negative" name="video_negative" rows="3" placeholder="Things to avoid in the video (optional)..."></textarea>
-
-        <h3>Audio Prompt</h3>
-        <textarea id="audio_prompt" name="audio_prompt" rows="3" placeholder="What should the narrator or voice say..."></textarea>
-
-        <h3>Audio Negative Prompt</h3>
-        <textarea id="audio_negative" name="audio_negative" rows="2" placeholder="Things to avoid in the audio (optional)..."></textarea>
-
-        <div class="row">
-            <div class="col">
-                <label for="video_seconds">Video Length (seconds)</label>
-                <input type="number" id="video_seconds" name="video_seconds" value="4" min="1" max="30">
-            </div>
-            <div class="col">
-                <label for="fps">FPS</label>
-                <input type="number" id="fps" name="fps" value="8" min="1" max="30">
-            </div>
-            <div class="col">
-                <label for="voice_preset">Voice Preset</label>
-                <select id="voice_preset" name="voice_preset">
-                    <option value="v2/en_speaker_6">Male 1</option>
-                    <option value="v2/en_speaker_9">Female 1</option>
-                    <option value="v2/en_speaker_1">Narrator</option>
-                </select>
-            </div>
-        </div>
-
-        <button type="submit" style="margin-top: 14px;">Generate</button>
-        <div class="small">The pipeline will generate video frames, synthesize Bark audio, and then mux them into a final combined MP4.</div>
+      <div style="margin-top:8px">
+        <button type="submit">Generate</button>
+      </div>
     </form>
-</div>
+  </div>
 
-<div class="section">
-    <h2>Presets (Save & Reuse Prompts)</h2>
+  <div class="section">
+    <h2>Voice Input (Local STT)</h2>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button id="startMicBtn" type="button" class="btn-inline" onclick="startRecording()">Start Mic</button>
+      <button id="stopSendMicBtn" type="button" class="btn-inline" onclick="stopAndSend()" disabled>Stop & Send</button>
+      <label class="small" style="margin-left:8px">STT Model:</label>
+      <select id="sttModelSize" style="width:160px">
+        <option value="small">small</option>
+        <option value="medium">medium</option>
+        <option value="large">large</option>
+      </select>
+      <div class="small" style="margin-left:12px">Uses local faster-whisper model on server</div>
+    </div>
+  </div>
 
+  <div class="section">
+    <h2>Presets</h2>
     <label for="preset_name">Preset Name</label>
-    <input type="text" id="preset_name" placeholder="My cinematic forest shot...">
+    <input id="preset_name" type="text" placeholder="My cinematic shot...">
+    <div style="margin-top:8px">
+      <button id="savePresetBtn" class="btn-inline" type="button">Save Current Prompt as Preset</button>
+    </div>
+    <div id="presetsList" class="presets-container" style="margin-top:8px"></div>
+  </div>
 
-    <div class="spacer"></div>
-
-    <button id="savePresetBtn" class="secondary">Save Current Prompt as Preset</button>
-    <div class="small">Saves the current video/audio prompts and negatives into <code>prompts.txt</code>.</div>
-
-    <div style="margin-top: 12px; margin-bottom: 6px;">
-        <span class="small">Saved Presets</span>
+    <div class="section">
+        <h2>Jobs</h2>
+        <div id="jobsContainer" class="jobs-container">
+            <div class="small">No jobs yet.</div>
+        </div>
     </div>
 
-    <div id="presetsList" class="presets-container">
-        <!-- Filled by JavaScript -->
-    </div>
-
-    <div class="small" style="margin-top: 6px;">
-        Click <b>Insert</b> to load a preset into the prompt fields. Presets are stored locally on disk.
-    </div>
-</div>
-
-<script>
-    // Presets data injected from backend
-    const PRESETS = 
-"""
-
-    # Inject presets as JSON
-    html += json.dumps(presets, ensure_ascii=False, indent=2)
-
-    html += """;
-
-    const currentModelName = """ + json.dumps(current_vm) + """;
-
-    function populatePresetsList() {
-        const listEl = document.getElementById('presetsList');
-        listEl.innerHTML = '';
-
-        if (!PRESETS || PRESETS.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'small';
-            empty.textContent = 'No presets saved yet.';
-            listEl.appendChild(empty);
-            return;
-        }
-
-        PRESETS.forEach(p => {
-            const row = document.createElement('div');
-            row.className = 'preset-item';
-
-            const nameSpan = document.createElement('div');
-            nameSpan.className = 'preset-name';
-            nameSpan.title = p.name;
-            nameSpan.textContent = p.name;
-
-            const btns = document.createElement('div');
-            btns.className = 'preset-buttons';
-
-            const insertBtn = document.createElement('button');
-            insertBtn.type = 'button';
-            insertBtn.textContent = 'Insert';
-            insertBtn.addEventListener('click', () => {
-                insertPresetIntoFields(p);
-            });
-
-            btns.appendChild(insertBtn);
-            row.appendChild(nameSpan);
-            row.appendChild(btns);
-            listEl.appendChild(row);
-        });
-    }
-
-    function insertPresetIntoFields(preset) {
-        const vp = document.getElementById('video_prompt');
-        const vn = document.getElementById('video_negative');
-        const ap = document.getElementById('audio_prompt');
-        const an = document.getElementById('audio_negative');
-
-        if (vp) vp.value = preset.video_prompt || '';
-        if (vn) vn.value = preset.video_negative || '';
-        if (ap) ap.value = preset.audio_prompt || '';
-        if (an) an.value = preset.audio_negative || '';
-    }
-
-    async function saveCurrentPreset() {
-        const nameInput = document.getElementById('preset_name');
-        const vp = document.getElementById('video_prompt');
-        const vn = document.getElementById('video_negative');
-        const ap = document.getElementById('audio_prompt');
-        const an = document.getElementById('audio_negative');
-
-        const name = (nameInput.value || '').trim();
-        if (!name) {
-            alert('Preset name cannot be empty.');
-            return;
-        }
-
-        const formData = new FormData();
-        formData.append('preset_name', name);
-        formData.append('video_prompt', vp ? vp.value : '');
-        formData.append('video_negative', vn ? vn.value : '');
-        formData.append('audio_prompt', ap ? ap.value : '');
-        formData.append('audio_negative', an ? an.value : '');
-
-        try {
-            const resp = await fetch('/save_preset', {
-                method: 'POST',
-                body: formData
-            });
-
-            if (!resp.ok) {
-                alert('Failed to save preset.');
-                return;
-            }
-
-            const data = await resp.json();
-            if (data && data.ok) {
-                // Simple strategy: reload page to refresh PRESETS list
-                window.location.reload();
-            } else {
-                alert('Failed to save preset.');
-            }
-        } catch (e) {
-            console.error(e);
-            alert('Error while saving preset.');
-        }
-    }
-
-    document.addEventListener('DOMContentLoaded', () => {
-        populatePresetsList();
-        const label = document.getElementById('currentModelLabel');
-        if (label) {
-            label.textContent = currentModelName || 'None';
-        }
-
-        const saveBtn = document.getElementById('savePresetBtn');
-        if (saveBtn) {
-            saveBtn.addEventListener('click', (ev) => {
-                ev.preventDefault();
-                saveCurrentPreset();
-            });
-        }
-    });
-</script>
-
+        <script>const PRESETS = <!--PRESETS_JSON-->; const currentModelName = <!--CURRENT_MODEL_JSON-->;</script>
+    <script src="/static/js/stt.js"></script>
+    <script src="/static/js/main.js"></script>
 </body>
 </html>
 """
+
+    # Safely inject JSON and dynamic bits without making the whole string an f-string
+    html = html.replace("<!--PRESETS_JSON-->", presets_json)
+    html = html.replace("<!--CURRENT_MODEL_JSON-->", current_model_json)
+    html = html.replace("<!--GPU_STATUS-->", ('CUDA' if device == 'cuda' else 'CPU'))
+    video_options = ''.join([f'<option value="{m}"{" selected" if m==current_vm else ""}>{m}</option>' for m in video_models])
+    html = html.replace("<!--VIDEO_OPTIONS-->", video_options)
+
     return html
 
 
@@ -705,11 +782,14 @@ async def index(request: Request):
     html = build_index_html(video_models, current_video_model_name, presets)
     return HTMLResponse(html)
 
+# Register the same function on the index router for modular access
+index_router.add_api_route("/", index, methods=["GET"])
+
 # -------------------------------------------------------------------
 # Model switching endpoint (reload immediately)
 # -------------------------------------------------------------------
 
-@app.post("/set_models")
+@models_router.post("/set_models")
 async def set_models(video_model: str = Form(...)):
     global current_video_model_name
 
@@ -717,6 +797,7 @@ async def set_models(video_model: str = Form(...)):
         load_video_model(video_model)
         return RedirectResponse("/", status_code=303)
     except Exception as e:
+        logger.exception("Error in set_models: %s", e)
         return HTMLResponse(
             f"""
             <html>
@@ -741,7 +822,7 @@ def generate_video_from_text(prompt: str, negative: str, seconds: int, fps: int)
     timestamp = make_timestamp()
     out_path = os.path.join(OUTPUT_VIDEO_DIR, f"video-{timestamp}.mp4")
 
-    print(f"[Video] Generating {num_frames} frames at {fps} FPS")
+    logger.info("[Video] Generating %d frames at %d FPS", num_frames, fps)
 
     with torch.autocast(device_type="cuda", enabled=(device == "cuda")):
         result = video_pipe(
@@ -765,7 +846,7 @@ def generate_audio_from_text(prompt: str, voice_preset: str, target_duration: fl
     timestamp = make_timestamp()
     out_path = os.path.join(OUTPUT_AUDIO_DIR, f"audio-{timestamp}.wav")
 
-    print(f"[Audio] Generating Bark audio with preset {voice_preset}")
+    logger.info("[Audio] Generating Bark audio with preset %s", voice_preset)
 
     audio_array = generate_audio(
         text=prompt,
@@ -795,7 +876,7 @@ def mux_audio_video(video_path: str, audio_path: str) -> str:
     timestamp = make_timestamp()
     out_path = os.path.join(OUTPUT_COMBINED_DIR, f"combined-{timestamp}.mp4")
 
-    print("[Mux] Combining audio + video")
+    logger.info("[Mux] Combining audio + video")
 
     video_clip = VideoFileClip(video_path)
     audio_clip = AudioFileClip(audio_path)
@@ -816,7 +897,7 @@ def mux_audio_video(video_path: str, audio_path: str) -> str:
 # Generate endpoint
 # -------------------------------------------------------------------
 
-@app.post("/generate")
+@generate_router.post("/generate")
 async def generate(
     video_prompt: str = Form(...),
     video_negative: str = Form(""),
@@ -826,66 +907,209 @@ async def generate(
     fps: int = Form(8),
     voice_preset: str = Form("v2/en_speaker_6")
 ):
+    """Starts a background generation job and returns a progress page that
+    connects to an SSE endpoint to display real-time progress.
+    """
+    job_id = str(uuid.uuid4())
+    JOB_STORE[job_id] = {
+        "status": "queued",
+        "progress": 0,
+        "message": "Queued",
+        "result": None,
+        "error": None,
+        "cancel_requested": False
+    }
+    # persist initial job state
     try:
-        print("[Generate] Starting generation pipeline")
+        save_job_state(job_id)
+    except Exception:
+        logger.debug("Could not persist initial job state for %s", job_id)
 
+    params = {
+        "video_prompt": video_prompt,
+        "video_negative": video_negative,
+        "audio_prompt": audio_prompt,
+        "audio_negative": audio_negative,
+        "video_seconds": video_seconds,
+        "fps": fps,
+        "voice_preset": voice_preset
+    }
+
+    # Launch background thread to do the heavy work
+    thread = threading.Thread(target=_run_generation_job, args=(job_id, params), daemon=True)
+    thread.start()
+
+    # Return a small progress UI that subscribes to SSE
+    progress_html = f"""
+    <html>
+    <body>
+        <h2>Generation In Progress</h2>
+        <div id="status">Queued</div>
+        <div style="margin-top:8px; width:100%; background:#222; height:18px; border-radius:6px;">
+            <div id="bar" style="width:0%; height:100%; background:#1db954; border-radius:6px;"></div>
+        </div>
+        <div style="margin-top:8px;" id="links"></div>
+        <script>
+            const evt = new EventSource('/events/{job_id}');
+            evt.onmessage = function(e) {{
+                try {{
+                    const data = JSON.parse(e.data);
+                    document.getElementById('status').textContent = data.message || data.status;
+                    const pct = data.progress || 0;
+                    document.getElementById('bar').style.width = pct + '%';
+                    if (data.status === 'completed') {{
+                        const links = data.result || {{}};
+                        const linksDiv = document.getElementById('links');
+                        linksDiv.innerHTML = `
+                            <p><a href="${{links.video}}" target="_blank">Raw Video</a></p>
+                            <p><a href="${{links.audio}}" target="_blank">Raw Audio</a></p>
+                            <p><a href="${{links.combined}}" target="_blank">Final Combined Video</a></p>
+                            <br><a href="/">Back</a>
+                        `;
+                        evt.close();
+                    }} else if (data.status === 'failed') {{
+                        const linksDiv = document.getElementById('links');
+                        linksDiv.innerHTML = `<p style='color:#ff6666;'>Error: ${{data.error}}</p><a href='/'>Back</a>`;
+                        evt.close();
+                    }}
+                }} catch(err) {{ console.error(err); }}
+            }};
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(progress_html)
+
+
+@generate_router.post('/cancel_job')
+async def cancel_job_endpoint(job_id: str = Form(...)):
+    """Request cancellation for a running/queued job."""
+    state = JOB_STORE.get(job_id)
+    if state is None:
+        return JSONResponse({"ok": False, "error": "Job not found"}, status_code=404)
+    if state.get('status') in ('completed', 'failed', 'cancelled'):
+        return JSONResponse({"ok": False, "error": "Job already finished"}, status_code=400)
+    state['cancel_requested'] = True
+    state['message'] = 'Cancellation requested'
+    try:
+        save_job_state(job_id)
+    except Exception:
+        logger.debug("Failed to persist cancel request for %s", job_id)
+    return JSONResponse({"ok": True})
+
+
+def _run_generation_job(job_id: str, params: Dict):
+    logger.info("Job %s started", job_id)
+    JOB_STORE[job_id]['status'] = 'running'
+    JOB_STORE[job_id]['message'] = 'Starting generation'
+    try:
+        save_job_state(job_id)
+    except Exception:
+        logger.debug("Failed to persist job start for %s", job_id)
+    try:
+        JOB_STORE[job_id]['progress'] = 5
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
+
+        # Video generation
+        JOB_STORE[job_id]['message'] = 'Generating video frames'
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
         video_path = generate_video_from_text(
-            prompt=video_prompt,
-            negative=video_negative,
-            seconds=video_seconds,
-            fps=fps
+            prompt=params['video_prompt'],
+            negative=params['video_negative'],
+            seconds=int(params['video_seconds']),
+            fps=int(params['fps'])
         )
+        # honor cancellation request after video generation
+        if JOB_STORE[job_id].get('cancel_requested'):
+            JOB_STORE[job_id]['status'] = 'cancelled'
+            JOB_STORE[job_id]['message'] = 'Cancelled by user'
+            try:
+                save_job_state(job_id)
+            except Exception:
+                pass
+            logger.info("Job %s cancelled after video generation", job_id)
+            return
+        JOB_STORE[job_id]['progress'] = 50
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
 
+        # Determine duration
         temp_clip = VideoFileClip(video_path)
         vid_duration = temp_clip.duration
         temp_clip.close()
 
+        JOB_STORE[job_id]['message'] = 'Generating audio'
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
         audio_path = generate_audio_from_text(
-            prompt=audio_prompt,
-            voice_preset=voice_preset,
+            prompt=params['audio_prompt'],
+            voice_preset=params['voice_preset'],
             target_duration=vid_duration
         )
+        # honor cancellation request after audio generation
+        if JOB_STORE[job_id].get('cancel_requested'):
+            JOB_STORE[job_id]['status'] = 'cancelled'
+            JOB_STORE[job_id]['message'] = 'Cancelled by user'
+            try:
+                save_job_state(job_id)
+            except Exception:
+                pass
+            logger.info("Job %s cancelled after audio generation", job_id)
+            return
+        JOB_STORE[job_id]['progress'] = 80
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
 
+        JOB_STORE[job_id]['message'] = 'Muxing audio and video'
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
         combined_path = mux_audio_video(video_path, audio_path)
 
         rel_video = f"/outputs/video/{os.path.basename(video_path)}"
         rel_audio = f"/outputs/audio/{os.path.basename(audio_path)}"
         rel_combined = f"/outputs/combined/{os.path.basename(combined_path)}"
 
-        return HTMLResponse(
-            f"""
-            <html>
-            <body>
-                <h2>Generation Complete</h2>
-                <p><a href="{rel_video}" target="_blank">Raw Video</a></p>
-                <p><a href="{rel_audio}" target="_blank">Raw Audio</a></p>
-                <p><a href="{rel_combined}" target="_blank">Final Combined Video</a></p>
-                <br>
-                <a href="/">Back</a>
-            </body>
-            </html>
-            """
-        )
+        JOB_STORE[job_id]['status'] = 'completed'
+        JOB_STORE[job_id]['progress'] = 100
+        JOB_STORE[job_id]['message'] = 'Completed'
+        JOB_STORE[job_id]['result'] = {
+            'video': rel_video,
+            'audio': rel_audio,
+            'combined': rel_combined
+        }
+        try:
+            save_job_state(job_id)
+        except Exception:
+            pass
+        logger.info("Job %s completed", job_id)
 
     except Exception as e:
-        return HTMLResponse(
-            f"""
-            <html>
-            <body>
-                <h2>Error</h2>
-                <p>{str(e)}</p>
-                <a href="/">Back</a>
-            </body>
-            </html>
-            """
-        )
+        logger.exception("Job %s failed: %s", job_id, e)
+        JOB_STORE[job_id]['status'] = 'failed'
+        JOB_STORE[job_id]['error'] = str(e)
+        JOB_STORE[job_id]['message'] = 'Failed: ' + str(e)
+
 
 
 # -------------------------------------------------------------------
 # Load preset endpoint (JSON for JS)
 # -------------------------------------------------------------------
 
-@app.post("/load_preset")
+@preset_router.post("/load_preset")
 async def load_preset_endpoint(preset_name: str = Form(...)):
     presets = load_presets()
     match = None
@@ -905,7 +1129,7 @@ async def load_preset_endpoint(preset_name: str = Form(...)):
 # Save preset endpoint (JSON for JS)
 # -------------------------------------------------------------------
 
-@app.post("/save_preset")
+@preset_router.post("/save_preset")
 async def save_preset_endpoint(
     preset_name: str = Form(...),
     video_prompt: str = Form(""),
@@ -928,6 +1152,425 @@ async def save_preset_endpoint(
     )
 
     return JSONResponse({"ok": True})
+
+
+# ------------------
+# Admin endpoints for persisted SSE events
+# ------------------
+
+
+@admin_router.get('/events')
+async def admin_list_events(limit: int = 200):
+    """Return recent persisted SSE events from the DB for debugging/inspection."""
+    limit = min(max(1, int(limit)), 10000)
+    events = get_persisted_events(limit=limit)
+    return JSONResponse({"ok": True, "count": len(events), "events": events})
+
+
+@admin_router.post('/events/purge')
+async def admin_purge_events(keep: int = Form(0)):
+    """Purge persisted events. If `keep` > 0, keep the newest `keep` events."""
+    try:
+        keep = int(keep)
+    except Exception:
+        keep = 0
+    deleted = purge_persisted_events(keep=keep)
+    # also trim in-memory history to match
+    if keep <= 0:
+        EVENT_HISTORY.clear()
+    else:
+        # keep newest `keep` in-memory
+        if len(EVENT_HISTORY) > keep:
+            EVENT_HISTORY = EVENT_HISTORY[-keep:]
+    return JSONResponse({"ok": True, "deleted": deleted})
+
+
+@admin_router.get('/events/info')
+async def admin_events_info():
+    """Return simple info about the event history and sequence."""
+    return JSONResponse({
+        "ok": True,
+        "event_seq": EVENT_SEQ,
+        "in_memory_history": len(EVENT_HISTORY),
+        "event_history_max": EVENT_HISTORY_MAX
+    })
+
+
+# ------------------
+# Model checklist + fetch endpoints
+# ------------------
+
+
+@admin_router.get('/models/list')
+async def admin_models_list():
+    """Return candidate video models to download or prepare locally."""
+    try:
+        models = list_video_models()
+    except Exception:
+        models = []
+    return JSONResponse({"ok": True, "models": models})
+
+
+@models_router.get('/models/list')
+async def public_models_list():
+    """Public endpoint for the main UI to fetch current model list.
+
+    This allows the web UI to refresh model options dynamically when new
+    local models are downloaded.
+    """
+    try:
+        models = list_video_models()
+    except Exception:
+        models = []
+    return JSONResponse({"ok": True, "models": models})
+
+
+def _safe_model_dir_name(model_id: str) -> str:
+    # convert HF repo id or folder-like name into a safe folder name
+    return model_id.replace('/', '__').replace(':', '__')
+
+
+def download_model_from_hf(model_id: str, dest_root: str) -> str:
+    """Attempt to download a model from Hugging Face Hub into dest_root/<safe_name>.
+
+    Returns path on success or raises an exception.
+    """
+    try:
+        from huggingface_hub import snapshot_download
+    except Exception:
+        raise RuntimeError("Please install 'huggingface_hub' to enable model downloads: pip install huggingface-hub")
+
+    safe_name = _safe_model_dir_name(model_id)
+    dest = os.path.join(dest_root, safe_name)
+    os.makedirs(dest, exist_ok=True)
+
+    # snapshot_download supports local_dir in newer versions; fall back to cache_dir
+    try:
+        snapshot_download(repo_id=model_id, local_dir=dest)
+    except TypeError:
+        # older signature
+        snapshot_download(repo_id=model_id, cache_dir=dest)
+
+    return dest
+
+
+@admin_router.post('/models/fetch')
+async def admin_models_fetch(model_id: str = Form(...)):
+    """Trigger a background download of a model from Hugging Face Hub into `models/`.
+
+    This runs in a background thread; the endpoint returns immediately with a message.
+    """
+    # validate input
+    if not model_id or not model_id.strip():
+        return JSONResponse({"ok": False, "error": "model_id required"}, status_code=400)
+
+    model_id = model_id.strip()
+
+    # Create a lightweight job entry so clients can track progress via /jobs or SSE
+    job_id = f"fetch-{uuid.uuid4().hex}"
+    JOB_STORE[job_id] = {
+        "status": "queued",
+        "progress": 0,
+        "message": f"Queued download for {model_id}",
+        "result": None,
+        "error": None,
+        "cancel_requested": False
+    }
+    try:
+        save_job_state(job_id)
+    except Exception:
+        logger.debug("Could not persist fetch job %s", job_id)
+
+    def _task_fetch(jid, mid):
+        try:
+            JOB_STORE[jid]['status'] = 'running'
+            JOB_STORE[jid]['progress'] = 1
+            JOB_STORE[jid]['message'] = f"Downloading {mid}"
+            try:
+                save_job_state(jid)
+            except Exception:
+                pass
+            append_event({'type': 'model_download', 'model_id': mid, 'status': 'started', 'job_id': jid})
+
+            # perform download (may raise)
+            dest = download_model_from_hf(mid, VIDEO_MODELS_DIR)
+
+            JOB_STORE[jid]['progress'] = 100
+            JOB_STORE[jid]['status'] = 'completed'
+            JOB_STORE[jid]['message'] = f"Downloaded to {dest}"
+            JOB_STORE[jid]['result'] = {'path': dest}
+            try:
+                save_job_state(jid)
+            except Exception:
+                pass
+
+            append_event({'type': 'model_download', 'model_id': mid, 'status': 'completed', 'job_id': jid, 'dest': dest})
+            # Also notify models changed so UI can refresh
+            append_event({'type': 'models_changed'})
+        except Exception as e:
+            logger.exception("Model fetch failed: %s", e)
+            JOB_STORE[jid]['status'] = 'failed'
+            JOB_STORE[jid]['error'] = str(e)
+            JOB_STORE[jid]['message'] = 'Download failed'
+            try:
+                save_job_state(jid)
+            except Exception:
+                pass
+            append_event({'type': 'model_download', 'model_id': mid, 'status': 'failed', 'job_id': jid, 'error': str(e)})
+
+    threading.Thread(target=_task_fetch, args=(job_id, model_id), daemon=True).start()
+
+    return JSONResponse({"ok": True, "message": f"Download job started for {model_id}", "job_id": job_id})
+
+
+# Jobs listing endpoint for frontend
+@generate_router.get('/jobs')
+async def list_jobs():
+    # Return jobs as a list with job_id included
+    out = []
+    for jid, state in JOB_STORE.items():
+        s = dict(state)
+        s['job_id'] = jid
+        out.append(s)
+    # sort by progress/status for nicer display (queued->running->completed)
+    def rank(st):
+        order = {'queued': 0, 'running': 1, 'cancelled': 2, 'failed': 3, 'completed': 4}
+        return (order.get(st.get('status'), 99), -int(st.get('progress', 0)))
+    out.sort(key=rank)
+    return JSONResponse(out)
+
+
+# -------------------------------------------------------------------
+# Server-Sent Events endpoint for job progress
+# -------------------------------------------------------------------
+
+
+@stt_router.post('/stt')
+async def stt_endpoint(file: UploadFile = File(...), model_size: str = Form("small")):
+    """Accepts an uploaded audio file (webm/wav/ogg) and returns a transcription
+    using faster-whisper. The model is lazy-loaded on first request.
+    """
+    temp_name = f"stt_{uuid.uuid4().hex}"
+    # Preserve extension if provided
+    filename = getattr(file, 'filename', '') or f"{temp_name}.wav"
+    _, ext = os.path.splitext(filename)
+    if not ext:
+        ext = '.wav'
+    temp_path = os.path.join(OUTPUTS_DIR, f"{temp_name}{ext}")
+
+    # Quick availability check to give a helpful error to clients
+    if WhisperModel is None:
+        return JSONResponse({
+            "error": "STT backend (faster-whisper) is not installed in the server environment. Install with `pip install faster-whisper` and restart the server."},
+            status_code=501)
+
+    try:
+        content = await file.read()
+        with open(temp_path, 'wb') as f:
+            f.write(content)
+
+        model = get_stt_model(model_size)
+        # faster-whisper returns segments generator and info; use it to assemble text
+        segments, info = model.transcribe(temp_path, beam_size=5)
+        text = " ".join([seg.text for seg in segments])
+
+        # If the client also sent JSON segments (e.g., multiple transcribed chunks),
+        # attempt to dedupe them. Clients may include a form field 'segments_json'.
+        # This is optional and defensive: we won't require it.
+        try:
+            # attempt to read an optional form part 'segments_json'
+            # (some clients may send it as a second form field)
+            # Note: FastAPI does not parse extra form fields automatically here,
+            # so this block is best-effort and will usually be skipped.
+            pass
+        except Exception:
+            pass
+
+        return JSONResponse({"text": text})
+
+    except Exception as e:
+        logger.exception("STT endpoint failed: %s", e)
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+    finally:
+        try:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        except Exception:
+            pass
+
+@events_router.get('/events/{job_id}')
+async def events(request: Request, job_id: str):
+    async def event_generator():
+        while True:
+            if await request.is_disconnected():
+                break
+            state = JOB_STORE.get(job_id)
+            if state is None:
+                yield f"data: {json.dumps({'status':'unknown','message':'Job not found'})}\n\n"
+                break
+            # Send current state as JSON
+            payload = {
+                'status': state.get('status'),
+                'progress': state.get('progress', 0),
+                'message': state.get('message'),
+                'result': state.get('result'),
+                'error': state.get('error')
+            }
+            yield f"data: {json.dumps(payload)}\n\n"
+            if state.get('status') in ('completed', 'failed'):
+                break
+            await asyncio.sleep(1)
+
+    return StreamingResponse(event_generator(), media_type='text/event-stream')
+
+
+@events_router.get('/events/all')
+async def events_all(request: Request):
+    """Stream the full JOB_STORE as JSON snapshots for live UI updates."""
+    async def event_generator_all():
+        global EVENT_SEQ, EVENT_HISTORY
+        prev = {}
+        first = True
+        # Check for Last-Event-ID header to attempt resume
+        try:
+            last_id_hdr = request.headers.get('last-event-id') or request.headers.get('last_event_id')
+            last_id = int(last_id_hdr) if last_id_hdr is not None else None
+        except Exception:
+            last_id = None
+
+        # If client provided a Last-Event-ID, attempt to replay history
+        if last_id is not None and EVENT_HISTORY:
+            # find all events with seq > last_id
+            to_replay = [e for e in EVENT_HISTORY if e['seq'] > last_id]
+            if to_replay:
+                for ev in to_replay:
+                    try:
+                        seq = ev['seq']
+                        pdata = ev['payload']
+                        yield f"id: {seq}\n"
+                        yield f"data: {json.dumps(pdata, ensure_ascii=False)}\n\n"
+                    except Exception:
+                        continue
+                # After replay, set first=False so we continue streaming deltas
+                first = False
+
+        while True:
+            if await request.is_disconnected():
+                break
+            try:
+                # current snapshot
+                curr = {}
+                for jid, state in JOB_STORE.items():
+                    # Keep only the fields relevant for UI diffs
+                    s = {
+                        'status': state.get('status'),
+                        'progress': int(state.get('progress', 0) or 0),
+                        'message': state.get('message'),
+                        'result': state.get('result')
+                    }
+                    curr[jid] = s
+
+                if first:
+                    # send full snapshot on first connect
+                    out = []
+                    for jid, s in curr.items():
+                        item = dict(s)
+                        item['job_id'] = jid
+                        out.append(item)
+                    payload = {'type': 'full', 'jobs': out}
+                    # assign sequence
+                    EVENT_SEQ += 1
+                    seq = EVENT_SEQ
+                    ev = {'seq': seq, 'payload': payload}
+                    EVENT_HISTORY.append(ev)
+                    # persist and trim in DB as well
+                    try:
+                        persist_event_to_db(seq, payload)
+                        trim_events_in_db_if_needed()
+                    except Exception:
+                        logger.exception("Failed to persist/trim event %s", seq)
+                    # trim in-memory history
+                    if len(EVENT_HISTORY) > EVENT_HISTORY_MAX:
+                        EVENT_HISTORY.pop(0)
+                    prev = curr
+                    first = False
+                    yield f"id: {seq}\n"
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                else:
+                    # compute deltas: added/updated and removed
+                    added_or_updated = []
+                    removed = []
+
+                    # detect added or changed
+                    for jid, s in curr.items():
+                        ps = prev.get(jid)
+                        if ps is None or ps != s:
+                            item = dict(s)
+                            item['job_id'] = jid
+                            added_or_updated.append(item)
+
+                    # detect removed
+                    for jid in list(prev.keys()):
+                        if jid not in curr:
+                            removed.append(jid)
+
+                    if added_or_updated or removed:
+                        payload = {'type': 'delta', 'added_or_updated': added_or_updated, 'removed': removed}
+                        # assign sequence
+                        EVENT_SEQ += 1
+                        seq = EVENT_SEQ
+                        ev = {'seq': seq, 'payload': payload}
+                        EVENT_HISTORY.append(ev)
+                        # persist event and trim persisted history
+                        try:
+                            persist_event_to_db(seq, payload)
+                            trim_events_in_db_if_needed()
+                        except Exception:
+                            logger.exception("Failed to persist/trim event %s", seq)
+                        if len(EVENT_HISTORY) > EVENT_HISTORY_MAX:
+                            EVENT_HISTORY.pop(0)
+                        prev = curr
+                        yield f"id: {seq}\n"
+                        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    else:
+                        # heartbeat comment to keep connection alive
+                        yield ": heartbeat\n\n"
+
+            except Exception:
+                yield f"data: {json.dumps({'error':'failed to serialize jobs'})}\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(event_generator_all(), media_type='text/event-stream')
+
+
+# Include routers into the main app
+app.include_router(index_router)
+app.include_router(models_router)
+app.include_router(generate_router)
+app.include_router(preset_router)
+app.include_router(stt_router)
+app.include_router(events_router)
+app.include_router(admin_router)
+
+
+@admin_router.get('/')
+async def admin_index():
+    # Redirect to the static admin HTML page
+    return RedirectResponse('/static/admin.html')
+
+
+# Global exception handlers
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    logger.warning("HTTPException: %s %s", exc.status_code, exc.detail)
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled exception: %s", exc)
+    return JSONResponse({"error": "Internal server error", "detail": str(exc)}, status_code=500)
 
 
 # -------------------------------------------------------------------

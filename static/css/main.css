@@ -1,0 +1,37 @@
+/* Main UI styles extracted from the HTML */
+:root {
+    --bg: #050b09;
+    --panel: #0f1f18;
+    --panel-alt: #12251d;
+    --text: #e0e0e0;
+    --muted: #a0a0a0;
+    --accent: #1db954;
+    --accent-hover: #25d366;
+    --accent-press: #158f3f;
+    --accent-gold: #f0c674;
+    --border: #264334;
+    --danger: #ff5555;
+}
+*{box-sizing:border-box}
+body{background-color:var(--bg);color:var(--text);font-family:"Segoe UI",Arial,sans-serif;margin:16px}
+h1,h2,h3{color:var(--accent-gold);margin-bottom:8px}
+h1{font-size:26px;margin-bottom:16px}
+h2{font-size:20px;border-bottom:1px solid var(--border);padding-bottom:4px;margin-bottom:12px}
+h3{font-size:16px;margin-top:12px;margin-bottom:4px}
+textarea,input,select{width:100%;background-color:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px;font-size:14px}
+textarea:focus,input:focus,select:focus{outline:1px solid var(--accent);border-color:var(--accent)}
+label{font-size:13px;color:var(--muted);display:block;margin-top:8px;margin-bottom:2px}
+button{background-color:var(--accent);color:#000;border:none;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer;margin-top:8px}
+button:hover{background-color:var(--accent-hover)}
+button:active{background-color:var(--accent-press)}
+button.secondary{background-color:transparent;color:var(--accent-gold);border:1px solid var(--accent-gold)}
+button.secondary:hover{background-color:rgba(240,198,116,0.1)}
+button.danger{background-color:var(--danger);color:#fff}
+.section{background-color:var(--panel);border:1px solid var(--border);padding:16px;margin-bottom:16px;border-radius:10px}
+.row{display:flex;gap:16px}
+.col{flex:1}
+a{color:var(--accent-gold)}a:hover{color:var(--accent-hover)}.small{font-size:12px;color:var(--muted)}
+.presets-container{max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;background-color:var(--panel-alt)}
+.preset-item{display:flex;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid #1b3025;font-size:13px}
+.preset-item:last-child{border-bottom:none}.preset-name{color:var(--accent-gold);font-weight:500;margin-right:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.preset-buttons{display:flex;gap:6px;flex-shrink:0}.preset-buttons button{padding:4px 8px;font-size:12px;margin-top:0}
+.top-bar{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}.top-bar-right{font-size:12px;color:var(--muted);text-align:right}.inline{display:inline-block}.spacer{height:8px}

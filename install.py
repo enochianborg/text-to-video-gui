@@ -68,6 +68,10 @@ def install_dependencies():
         "numpy"
     ]
 
+    # Optional: faster-whisper for local speech-to-text (STT)
+    # Note: faster-whisper requires ffmpeg to be installed on the system path.
+    deps.append("faster-whisper")
+
     for d in deps:
         pip_install(d)
 
@@ -118,7 +122,8 @@ def create_config_files():
 
 def launch_main():
     print("[Installer] Launching main.py...")
-    subprocess.run([sys.executable, "main.py"])
+    # Launch the upgraded 3main.py by default
+    subprocess.run([sys.executable, "3main.py"])
 
 
 # -------------------------------------------------------------------

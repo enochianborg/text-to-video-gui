@@ -11,7 +11,8 @@ REQUIRED_PACKAGES = [
     "numpy",
     "soundfile",
     "fastapi",
-    "uvicorn"
+    "uvicorn",
+    "faster_whisper"
 ]
 
 FOLDERS = [
@@ -24,6 +25,7 @@ FOLDERS = [
 ]
 
 CHROME_PATH = "C:/Program Files/Google/Chrome/Application/chrome.exe"
+import shutil
 
 def check_python():
     return sys.version.startswith("3.10")
@@ -59,6 +61,10 @@ def check_folders():
 def check_chrome():
     return os.path.exists(CHROME_PATH)
 
+
+def check_ffmpeg():
+    return shutil.which('ffmpeg') is not None
+
 def banner():
     print("\n==============================================")
     print("   TEXT-TO-VIDEO ENVIRONMENT CHECKER")
@@ -79,6 +85,9 @@ def main():
 
     print("\nCUDA / GPU:")
     status("CUDA Available", check_cuda())
+
+    print("\nFFmpeg:")
+    status("ffmpeg on PATH", check_ffmpeg())
 
     print("\nFolder Structure:")
     missing = check_folders()
